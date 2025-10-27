@@ -1,0 +1,334 @@
+#include <stdio.h>
+
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+#include <cuda_runtime.h>
+#include <cuda_gl_interop.h>
+
+#include <iostream>
+#include <ctime>
+
+
+// for taking screenshots
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
+#define DEBUG 1
+
+#include "shader.h"
+#include "math/vec3.h"
+#include "math/defines.h"
+#include "ray-tracer/ray.h"
+#include "ray-tracer/camera.h"
+#include "utils/cuda_utils.h"
+#include "config.h"
+#include "black_hole.h"
+
+
+// Camera parameters
+const vec3  cam_position = vec3(0, 1, 20);
+const vec3  cam_up = vec3(0, 1, 0);
+const float cam_yaw = -90.0f;
+const float cam_pitch = 0.0f;
+const float cam_fov = 45.0f;
+const float cam_near = 0.1f;
+const float cam_far = 100.0f;
+Camera camera(cam_position, cam_up, cam_yaw, cam_pitch, cam_fov, cam_near, cam_far, Config::ASPECT);
+float widthMultiplier = Config::INV_WIDTH * camera.fullwidth;
+float heightMultiplier = Config::INV_HEIGHT * camera.fullheight;
+
+Blackhole blackhole(0.5f);
+
+void framebuffer_size_callback(GLFWwindow *window, int width, int height);
+void mouse_callback(GLFWwindow* window, double xposIn, double yposIn);
+void processInput(GLFWwindow *window);
+void takeScreenshot(GLFWwindow *window, const std::string &filename);
+
+const char *vertexShaderPath = "assets/shaders/cuda/vert.vs";
+const char *fragmentShaderPath = "assets/shaders/cuda/frag.fs";
+
+
+__global__
+void render(
+    uchar4 *ptr, 
+    const int width, const int height, 
+    const float wMult, const float hMult, 
+    const float dh,
+    Camera camera, 
+    Blackhole blackhole,
+    bool useGeodesic
+) 
+{
+	int pixelx = threadIdx.x + blockIdx.x * blockDim.x;
+	int pixely = threadIdx.y + blockIdx.y * blockDim.y;
+    if (pixelx >= width || pixely >= height) return;
+	int offset = pixelx + pixely * width;
+    
+
+    float imagePlaneU = (float)pixelx * wMult;
+    float imagePlaneV = (float)pixely * hMult;
+    
+    vec3 rayOrigin = camera.position, oldpos = rayOrigin, color(0.3f, 0.5f, 0.9f);
+    vec3 rayDest = camera.bottomleft + imagePlaneU * camera.right + imagePlaneV * camera.up;
+    vec3 norm_dir = (rayDest - rayOrigin);
+    norm_dir.normalize_self();
+
+    vec3 u = camera.position.normalize(); // cam - blackhole actually but our blackhole is at the origin
+    vec3 w = u.cross(norm_dir).normalize();
+    vec3 v = w.cross(u).normalize();
+    Ray ray(rayOrigin, norm_dir, u, v);
+
+    for (int i = 0; i < Simulation::MAX_STEPS; i++) {
+        oldpos = ray.w_position;
+        
+        // Toggle between geodesic (with gravitational lensing) and cartesian (straight line)
+        if (useGeodesic) {
+            ray.step_rk4(dh, blackhole.radius, u, v);
+        } else {
+            ray.step_cartesian(norm_dir, dh);
+        }
+        
+        if (ray.r < blackhole.radius) {
+            float phi = atan2f(ray.w_position.z, ray.w_position.x);
+            float theta = acosf(ray.w_position.y / blackhole.radius);
+            int a = fmodf(floorf(phi / PIover4 * 2), 2.0f);
+            int b = fmodf(floorf(theta / (PIover4)), 2.0f);
+            color = vec3(1.0f * ((a + b) & 1), 0.0f, 0.0f);
+            break;
+        }
+
+        if ((fabsf(oldpos.y) < 1e-7 || ray.w_position.y * oldpos.y < 0) && ray.r < blackhole.accr_r2 && ray.r > blackhole.accr_r1) {
+            color = vec3(0.4f, 1.0f, 0.4f);
+            break;
+        }
+    }
+    // color.setXYZ((ray.w_position.x/ray.r + 1.0f)/2.0f, (ray.w_position.y/ray.r + 1.0f)/2.0f, (ray.w_position.z/ray.r + 1.0f)/2.0f);
+
+
+    ptr[offset] = make_uchar4(
+        fminf(255.0f, color.r * 255.0f), 
+        fminf(255.0f, color.g * 255.0f),
+        fminf(255.0f, color.b * 255.0f),
+        255
+    );
+}
+
+
+
+int main() {
+    if (!glfwInit())
+    {
+        std::cerr << "Failed to initialize GLFW\n";
+        return -1;
+    }
+    GLFWwindow *window = glfwCreateWindow(Config::WIDTH, Config::HEIGHT, "Black Hole", NULL, NULL);
+    if (!window)
+    {
+        std::cerr << "Failed to create GLFW window\n";
+        glfwTerminate();
+        return -1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3); // Use core OpenGL 3+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwMakeContextCurrent(window);
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+    glfwSetCursorPosCallback(window, mouse_callback);
+    glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
+    
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress))
+    {
+        std::cerr << "Failed to initialize GLAD\n";
+        return -1;
+    }
+
+    Shader shader(vertexShaderPath, fragmentShaderPath);
+
+    GLuint vao;
+    GLuint pbo;
+    GLuint texture;
+    cudaGraphicsResource* cuda_resource;
+
+    // init VAO
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+
+    // Pixel buffer object for shared resource with CUDA
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, Config::WIDTH * Config::HEIGHT * 4, nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    cudaGraphicsGLRegisterBuffer(&cuda_resource, pbo, cudaGraphicsMapFlagsWriteDiscard); // using this flag because we only need to write, not read the previous stuff
+
+    // Texture for fullscreen quad
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, Config::WIDTH, Config::HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); 
+
+    shader.use();
+    shader.setInt("tex", 0);
+    // glUniform1i(glGetUniformLocation(shader, "tex"), 0);
+
+    blackhole.print();
+
+    //For logging the results
+    while (!glfwWindowShouldClose(window)) {
+        float currentFrame = (float)glfwGetTime();
+        g_state.deltaTime = currentFrame - g_state.lastFrame;
+        g_state.lastFrame = currentFrame;
+        
+        uchar4* device_pointer;
+        size_t size;
+        cudaGraphicsMapResources(1, &cuda_resource, NULL);        
+        cudaGraphicsResourceGetMappedPointer((void**)&device_pointer, &size, cuda_resource);
+        
+        dim3 blocksPerGrid((Config::WIDTH + 15)/16, (Config::HEIGHT + 15)/16);
+        dim3 threadsPerBlock(16, 16);
+
+            render<<<blocksPerGrid, threadsPerBlock>>>(device_pointer, 
+                Config::WIDTH, Config::HEIGHT, 
+                widthMultiplier, heightMultiplier,
+                Simulation::dh,
+                camera, blackhole,
+                g_state.useGeodesic
+            );
+
+        cudaDeviceSynchronize();
+        cudaGraphicsUnmapResources(1, &cuda_resource, NULL);
+
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Config::WIDTH, Config::HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        
+        processInput(window);
+        glfwSwapBuffers(window);     // Swap double buffer
+        glfwPollEvents();            // Handle input events
+    }
+    takeScreenshot(window, "./logs");
+
+    shader.del();
+    glDeleteBuffers(1, &pbo);
+    glDeleteTextures(1, &texture);
+    cudaGraphicsUnregisterResource(cuda_resource);
+    glfwDestroyWindow(window); //! order of operation correct?
+    glfwTerminate();
+        
+    return 0;
+}
+
+
+void processInput(GLFWwindow *window)
+{
+    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS){
+        glfwSetWindowShouldClose(window, true);
+        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS){
+        camera.handleKeyboardInput(FORWARD, g_state.deltaTime);
+        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS){
+        camera.handleKeyboardInput(BACKWARD, g_state.deltaTime);
+        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS){
+        camera.handleKeyboardInput(LEFT, g_state.deltaTime);
+        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS){
+        camera.handleKeyboardInput(RIGHT, g_state.deltaTime);
+        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS && !g_state.screenshotTaken) {
+        takeScreenshot(window, "./assets/screenshots");
+        g_state.screenshotTaken = true;
+    }
+    if (glfwGetKey(window, GLFW_KEY_P) == GLFW_RELEASE) {
+        g_state.screenshotTaken = false;
+    }
+    
+    // Toggle rendering mode with M key
+    if (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS && !g_state.modeTogglePressed) {
+        g_state.useGeodesic = !g_state.useGeodesic;
+        g_state.modeTogglePressed = true;
+        std::cout << "Rendering mode: " << (g_state.useGeodesic ? "GEODESIC (with gravitational lensing)" : "CARTESIAN (straight line)") << std::endl;
+    }
+    if (glfwGetKey(window, GLFW_KEY_M) == GLFW_RELEASE) {
+        g_state.modeTogglePressed = false;
+    }
+}
+
+void framebuffer_size_callback(GLFWwindow *window, int width, int height)
+{
+    // make sure the viewport matches the new window dimensions; note that width and
+    // height will be significantly larger than specified on retina displays.
+    glViewport(0, 0, width, height);
+}
+
+// Process mouse movement
+void mouse_callback(GLFWwindow* window, double xposIn, double yposIn)
+{
+    float xpos = static_cast<float>(xposIn);
+    float ypos = static_cast<float>(yposIn);
+
+    if (g_state.firstMouse)
+    {
+        g_state.lastX = xpos;
+        g_state.lastY = ypos;
+        g_state.firstMouse = false;
+    }
+
+    float xoffset = xpos - g_state.lastX;
+    float yoffset = g_state.lastY - ypos; // reversed since y-coordinates go from bottom to top
+    g_state.lastX = xpos;
+    g_state.lastY = ypos;
+
+    camera.handleMouseMovement(xoffset, yoffset);
+}
+
+void takeScreenshot(GLFWwindow *window, const std::string &folderPath)
+{
+    int width, height;
+    glfwGetFramebufferSize(window, &width, &height);
+
+    std::vector<unsigned char> pixels(3 * width * height);
+
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+
+    // Flip vertically
+    for (int j = 0; j < height / 2; ++j)
+    {
+        for (int i = 0; i < width * 3; ++i)
+        {
+            std::swap(pixels[j * width * 3 + i], pixels[(height - 1 - j) * width * 3 + i]);
+        }
+    }
+    // Generate timestamp for filename
+    std::time_t now = std::time(nullptr);
+    std::tm localTime;
+#ifdef _WIN32
+    localtime_s(&localTime, &now);
+#else
+    localtime_r(&now, &localTime);
+#endif
+
+    char buffer[64];
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d_%H-%M-%S", &localTime);
+    std::string filePath = folderPath + "/screenshot_" + buffer + ".png";
+    // Save PNG
+    stbi_write_png(filePath.c_str(), width, height, 3, pixels.data(), width * 3);
+    std::cout << "Screenshot saved to: " << filePath << std::endl;
+}
