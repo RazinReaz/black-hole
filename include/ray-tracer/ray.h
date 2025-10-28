@@ -77,7 +77,7 @@ Ray::Ray(const vec3 &orig, const vec3 &norm_dir, const vec3 &u, const vec3 &v)
     phi = 0;
     dr = norm_dir.dot(u);
     dphi = norm_dir.dot(v) / r;
-    E = 1; // since we don't want to calculate proper time or redshift since we are not in the frame of the blackhole
+    E = 1; // since we don't want to calculate proper time or redshift
     L = w_position.cross(norm_dir).length();
 }
 

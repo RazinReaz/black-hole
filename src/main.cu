@@ -8,11 +8,16 @@
 
 #include <iostream>
 #include <ctime>
+#include <vector>
 
 
 // for taking screenshots
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 
 #define DEBUG 1
 
@@ -24,10 +29,11 @@
 #include "utils/cuda_utils.h"
 #include "config.h"
 #include "black_hole.h"
+#include "perlin_noise.h"
 
 
 // Camera parameters
-const vec3  cam_position = vec3(0, 1, 20);
+const vec3  cam_position = vec3(0, 1, 10);
 const vec3  cam_up = vec3(0, 1, 0);
 const float cam_yaw = -90.0f;
 const float cam_pitch = 0.0f;
@@ -38,7 +44,8 @@ Camera camera(cam_position, cam_up, cam_yaw, cam_pitch, cam_fov, cam_near, cam_f
 float widthMultiplier = Config::INV_WIDTH * camera.fullwidth;
 float heightMultiplier = Config::INV_HEIGHT * camera.fullheight;
 
-Blackhole blackhole(0.5f);
+Blackhole blackhole(0.2f);
+float t = 0.0f;
 
 void framebuffer_size_callback(GLFWwindow *window, int width, int height);
 void mouse_callback(GLFWwindow* window, double xposIn, double yposIn);
@@ -47,7 +54,12 @@ void takeScreenshot(GLFWwindow *window, const std::string &filename);
 
 const char *vertexShaderPath = "assets/shaders/cuda/vert.vs";
 const char *fragmentShaderPath = "assets/shaders/cuda/frag.fs";
+const char *skyboxPath = "assets/skybox/space3.jpg";
 
+
+// CUDA/OpenGL texture object for sky
+cudaTextureObject_t skyTex = 0;
+cudaArray_t skyCudaArray = nullptr; // keep for cleanup
 
 __global__
 void render(
@@ -57,7 +69,9 @@ void render(
     const float dh,
     Camera camera, 
     Blackhole blackhole,
-    bool useGeodesic
+    bool useGeodesic,
+    float time,
+    cudaTextureObject_t skyTex
 ) 
 {
 	int pixelx = threadIdx.x + blockIdx.x * blockDim.x;
@@ -68,8 +82,9 @@ void render(
 
     float imagePlaneU = (float)pixelx * wMult;
     float imagePlaneV = (float)pixely * hMult;
-    
-    vec3 rayOrigin = camera.position, oldpos = rayOrigin, color(0.3f, 0.5f, 0.9f);
+    vec3 color = vec3(0.0f, 0.0f, 0.0f);
+    vec3 rayOrigin = camera.position, oldpos = rayOrigin;
+
     vec3 rayDest = camera.bottomleft + imagePlaneU * camera.right + imagePlaneV * camera.up;
     vec3 norm_dir = (rayDest - rayOrigin);
     norm_dir.normalize_self();
@@ -78,6 +93,7 @@ void render(
     vec3 w = u.cross(norm_dir).normalize();
     vec3 v = w.cross(u).normalize();
     Ray ray(rayOrigin, norm_dir, u, v);
+    bool hit = false;
 
     for (int i = 0; i < Simulation::MAX_STEPS; i++) {
         oldpos = ray.w_position;
@@ -90,27 +106,48 @@ void render(
         }
         
         if (ray.r < blackhole.radius) {
-            float phi = atan2f(ray.w_position.z, ray.w_position.x);
-            float theta = acosf(ray.w_position.y / blackhole.radius);
-            int a = fmodf(floorf(phi / PIover4 * 2), 2.0f);
-            int b = fmodf(floorf(theta / (PIover4)), 2.0f);
-            color = vec3(1.0f * ((a + b) & 1), 0.0f, 0.0f);
+            color.setXYZ(0.0f, 0.0f, 0.0f);
+            hit = true;
             break;
         }
 
-        if ((fabsf(oldpos.y) < 1e-7 || ray.w_position.y * oldpos.y < 0) && ray.r < blackhole.accr_r2 && ray.r > blackhole.accr_r1) {
-            color = vec3(0.4f, 1.0f, 0.4f);
-            break;
+        // check if hit with accretion disk
+        if (ray.w_position.y * oldpos.y < 0) {
+            float t = -oldpos.y / (ray.w_position.y - oldpos.y);
+            vec3 intersection = oldpos + t * (ray.w_position - oldpos);
+            float r = intersection.length();
+            if (r < blackhole.accr_r2 && r > blackhole.accr_r1) {
+                float phi = atan2f(intersection.z, intersection.x);
+                float angular_velocity = 1.0f / powf(r, 1.5f);
+                float swirling_phi = phi + angular_velocity * time;
+                float noise = perlin_noise_2d(r * 5.0f, swirling_phi * 5.0f) * 0.5f + 0.5f;
+                
+                float density = blackhole.disk_density(intersection.y, r, phi);
+                vec3 basecolor = lerp(vec3(0.0f, 0.0f, 0.0f), vec3(1.0f, 1.0f, 1.0f), density * noise);
+                // basecolor *= density;
+                color.setXYZ(basecolor.r, basecolor.g, basecolor.b);
+                hit = true;
+                break;
+            }
         }
     }
-    // color.setXYZ((ray.w_position.x/ray.r + 1.0f)/2.0f, (ray.w_position.y/ray.r + 1.0f)/2.0f, (ray.w_position.z/ray.r + 1.0f)/2.0f);
+    if (!hit) {
+        color.setXYZ(0.0f, 0.0f, 0.0f);
+        // vec3 ray_dir = (ray.w_position - oldpos).normalize();
+        // float phi = acosf(fmaxf(-1.0f, fminf(1.0f, ray_dir.y)));
+        // float theta = atan2f(ray_dir.z, ray_dir.x);
+        // float texu = (theta + PI) / (2.0f * PI);
+        // float texv = phi / PI;
+        // float4 skyColor = tex2D<float4>(skyTex, texu, texv);
+        // color.setXYZ(skyColor.x, skyColor.y, skyColor.z);
+    }
 
 
     ptr[offset] = make_uchar4(
         fminf(255.0f, color.r * 255.0f), 
         fminf(255.0f, color.g * 255.0f),
         fminf(255.0f, color.b * 255.0f),
-        255
+        255.0f
     );
 }
 
@@ -129,6 +166,9 @@ int main() {
         glfwTerminate();
         return -1;
     }
+
+    // Set window position (x, y) in screen coordinates from top-left corner of screen
+    glfwSetWindowPos(window, Config::WINDOW_POS_X, Config::WINDOW_POS_Y);
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3); // Use core OpenGL 3+
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
@@ -158,8 +198,9 @@ int main() {
     // Pixel buffer object for shared resource with CUDA
     glGenBuffers(1, &pbo);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, Config::WIDTH * Config::HEIGHT * 4, nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, Config::WIDTH * Config::HEIGHT * sizeof(uchar4), nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    CUDA_CHECK(cudaSetDevice(0));
 
     cudaGraphicsGLRegisterBuffer(&cuda_resource, pbo, cudaGraphicsMapFlagsWriteDiscard); // using this flag because we only need to write, not read the previous stuff
 
@@ -170,18 +211,63 @@ int main() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); 
 
+    // === Load skybox HDR texture and create CUDA texture object ===
+    int texWidth, texHeight, texChannels;
+    // float* imageData = stbi_loadf(skyboxPath, &texWidth, &texHeight, &texChannels, 0);
+    unsigned char* imageData = stbi_load(skyboxPath, &texWidth, &texHeight, &texChannels, 0);
+    if (!imageData) {
+        std::cerr << "Failed to load skybox HDR texture\n";
+    } else {
+        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float4>();
+        cudaArray_t cudaArray = nullptr;
+        CUDA_CHECK(cudaMallocArray(&cudaArray, &channelDesc, texWidth, texHeight));
+        skyCudaArray = cudaArray;
+
+        std::vector<float4> hostData(texWidth * texHeight);
+        for (int i = 0; i < texWidth * texHeight; ++i) {
+            hostData[i] = make_float4(
+                imageData[i * texChannels + 0] / 255.0f,
+                imageData[i * texChannels + 1] / 255.0f,
+                imageData[i * texChannels + 2] / 255.0f,
+                1.0f
+            );
+        }
+        cudaMemcpy2DToArray(cudaArray, 0, 0,
+                            hostData.data(),
+                            texWidth * sizeof(float4),
+                            texWidth * sizeof(float4),
+                            texHeight,
+                            cudaMemcpyHostToDevice);
+
+        struct cudaResourceDesc resDesc = {};
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = cudaArray;
+
+        struct cudaTextureDesc texDesc = {};
+        texDesc.addressMode[0] = cudaAddressModeWrap;
+        texDesc.addressMode[1] = cudaAddressModeClamp;
+        texDesc.filterMode = cudaFilterModeLinear;
+        texDesc.readMode = cudaReadModeElementType;
+        texDesc.normalizedCoords = 1;
+
+        CUDA_CHECK(cudaCreateTextureObject(&skyTex, &resDesc, &texDesc, nullptr));
+
+        // stbi_image_free(hdrData);
+        stbi_image_free(imageData);
+        std::cout << "Loaded skybox texture (" << texWidth << "x" << texHeight << ")\n";
+    }
+
     shader.use();
     shader.setInt("tex", 0);
-    // glUniform1i(glGetUniformLocation(shader, "tex"), 0);
 
     blackhole.print();
 
-    //For logging the results
     while (!glfwWindowShouldClose(window)) {
         float currentFrame = (float)glfwGetTime();
         g_state.deltaTime = currentFrame - g_state.lastFrame;
         g_state.lastFrame = currentFrame;
-        
+        t += g_state.deltaTime;
+
         uchar4* device_pointer;
         size_t size;
         cudaGraphicsMapResources(1, &cuda_resource, NULL);        
@@ -195,7 +281,8 @@ int main() {
                 widthMultiplier, heightMultiplier,
                 Simulation::dh,
                 camera, blackhole,
-                g_state.useGeodesic
+                g_state.useGeodesic, t,
+                skyTex
             );
 
         cudaDeviceSynchronize();
@@ -218,10 +305,19 @@ int main() {
     }
     takeScreenshot(window, "./logs");
 
+    if (skyTex) {
+        cudaDestroyTextureObject(skyTex);
+        skyTex = 0;
+    }
+    if (skyCudaArray) {
+        cudaFreeArray(skyCudaArray);
+        skyCudaArray = nullptr;
+    }
     shader.del();
+    cudaGraphicsUnregisterResource(cuda_resource);
+    glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &pbo);
     glDeleteTextures(1, &texture);
-    cudaGraphicsUnregisterResource(cuda_resource);
     glfwDestroyWindow(window); //! order of operation correct?
     glfwTerminate();
         
@@ -233,24 +329,25 @@ void processInput(GLFWwindow *window)
 {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS){
         glfwSetWindowShouldClose(window, true);
-        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
     }
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS){
         camera.handleKeyboardInput(FORWARD, g_state.deltaTime);
-        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
     }
     if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS){
         camera.handleKeyboardInput(BACKWARD, g_state.deltaTime);
-        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
     }
     if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS){
         camera.handleKeyboardInput(LEFT, g_state.deltaTime);
-        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
     }
     if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS){
         camera.handleKeyboardInput(RIGHT, g_state.deltaTime);
-        // std::cout << "Camera position: " << camera.position.x << ", " << camera.position.y << ", " << camera.position.z << std::endl;
     }
+    if (glfwGetKey(window, GLFW_KEY_Z) == GLFW_PRESS){
+        camera.handleKeyboardInput(DOWN, g_state.deltaTime);
+    }
+    if (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS){
+        camera.handleKeyboardInput(UP, g_state.deltaTime);
+    }   
     if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS && !g_state.screenshotTaken) {
         takeScreenshot(window, "./assets/screenshots");
         g_state.screenshotTaken = true;

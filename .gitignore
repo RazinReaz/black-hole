@@ -7,6 +7,7 @@ bin/
 
 *.txt
 *.png
+*.hdr
 
 # Ignore dependency libraries (if not part of the repo)
 dependencies/
