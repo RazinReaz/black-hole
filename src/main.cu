@@ -33,7 +33,7 @@
 
 
 // Camera parameters
-const vec3  cam_position = vec3(0, 1, 10);
+const vec3  cam_position = vec3(0, 1, 20);
 const vec3  cam_up = vec3(0, 1, 0);
 const float cam_yaw = -90.0f;
 const float cam_pitch = 0.0f;
@@ -44,7 +44,7 @@ Camera camera(cam_position, cam_up, cam_yaw, cam_pitch, cam_fov, cam_near, cam_f
 float widthMultiplier = Config::INV_WIDTH * camera.fullwidth;
 float heightMultiplier = Config::INV_HEIGHT * camera.fullheight;
 
-Blackhole blackhole(0.2f);
+Blackhole blackhole(1.0f);
 float t = 0.0f;
 
 void framebuffer_size_callback(GLFWwindow *window, int width, int height);
@@ -83,7 +83,7 @@ void render(
     float imagePlaneU = (float)pixelx * wMult;
     float imagePlaneV = (float)pixely * hMult;
     vec3 color = vec3(0.0f, 0.0f, 0.0f);
-    vec3 rayOrigin = camera.position, oldpos = rayOrigin;
+    vec3 rayOrigin = camera.position, p0 = rayOrigin, p1;
 
     vec3 rayDest = camera.bottomleft + imagePlaneU * camera.right + imagePlaneV * camera.up;
     vec3 norm_dir = (rayDest - rayOrigin);
@@ -94,52 +94,57 @@ void render(
     vec3 v = w.cross(u).normalize();
     Ray ray(rayOrigin, norm_dir, u, v);
     bool hit = false;
+    float transmittance = 1.0f;
 
     for (int i = 0; i < Simulation::MAX_STEPS; i++) {
-        oldpos = ray.w_position;
-        
+        p0 = ray.w_position;
         // Toggle between geodesic (with gravitational lensing) and cartesian (straight line)
-        if (useGeodesic) {
-            ray.step_rk4(dh, blackhole.radius, u, v);
-        } else {
-            ray.step_cartesian(norm_dir, dh);
-        }
+        if (useGeodesic) {ray.step_rk4(dh, blackhole.radius, u, v); } 
+        else { ray.step_cartesian(norm_dir, dh); }
         
-        if (ray.r < blackhole.radius) {
-            color.setXYZ(0.0f, 0.0f, 0.0f);
+        if (ray.r <= blackhole.radius) {
             hit = true;
             break;
         }
+        p1 = ray.w_position;
 
-        // check if hit with accretion disk
-        if (ray.w_position.y * oldpos.y < 0) {
-            float t = -oldpos.y / (ray.w_position.y - oldpos.y);
-            vec3 intersection = oldpos + t * (ray.w_position - oldpos);
-            float r = intersection.length();
-            if (r < blackhole.accr_r2 && r > blackhole.accr_r1) {
-                float phi = atan2f(intersection.z, intersection.x);
-                float angular_velocity = 1.0f / powf(r, 1.5f);
-                float swirling_phi = phi + angular_velocity * time;
-                float noise = perlin_noise_2d(r * 5.0f, swirling_phi * 5.0f) * 0.5f + 0.5f;
-                
-                float density = blackhole.disk_density(intersection.y, r, phi);
-                vec3 basecolor = lerp(vec3(0.0f, 0.0f, 0.0f), vec3(1.0f, 1.0f, 1.0f), density * noise);
-                // basecolor *= density;
-                color.setXYZ(basecolor.r, basecolor.g, basecolor.b);
-                hit = true;
-                break;
+
+        // check if hit with accretion disk volume (toroidal prism)
+
+        // -------crossed------   ---------entered/exited volume------------   ------------entered/exited volume-------------
+        if ((p0.y * p1.y < 0) || (fabsf(p0.y) < blackhole.disk_height * 0.5f) || (fabsf(p1.y) < blackhole.disk_height * 0.5f)) {
+            
+            float r0 = sqrtf(p0.x * p0.x + p0.z * p0.z);
+            float r1 = sqrtf(p1.x * p1.x + p1.z * p1.z);
+            
+            if (fmaxf(r0, r1) > blackhole.accr_r1 && fminf(r0, r1) < blackhole.accr_r2) {
+                // volumetric rendering start
+                vec3 dir = (p1 - p0);
+                float step_size = 0.01f;
+                for (float t = 0.0f; t<=1.0f; t += step_size) {
+                    vec3 pos = p0 + t * dir;
+                    float r = sqrtf(pos.x * pos.x + pos.z * pos.z);
+                    float density = blackhole.disk_density(pos.y, r);
+                    vec3 emission = blackhole.disk_emission(r);
+                    color += emission * density * transmittance * step_size;
+                    transmittance *= expf(-density * blackhole.absorption * step_size);
+                    if (transmittance < 1e-4f) {
+                        hit = true;
+                        break;
+                    }
+                }
             }
         }
     }
     if (!hit) {
-        color.setXYZ(0.0f, 0.0f, 0.0f);
-        // vec3 ray_dir = (ray.w_position - oldpos).normalize();
-        // float phi = acosf(fmaxf(-1.0f, fminf(1.0f, ray_dir.y)));
-        // float theta = atan2f(ray_dir.z, ray_dir.x);
-        // float texu = (theta + PI) / (2.0f * PI);
-        // float texv = phi / PI;
-        // float4 skyColor = tex2D<float4>(skyTex, texu, texv);
-        // color.setXYZ(skyColor.x, skyColor.y, skyColor.z);
+        // color.setXYZ(0.0f, 0.0f, 0.0f);
+        vec3 ray_dir = (p1 - p0).normalize();
+        float phi = acosf(fmaxf(-1.0f, fminf(1.0f, ray_dir.y)));
+        float theta = atan2f(ray_dir.z, ray_dir.x);
+        float texu = (theta + PI) / (2.0f * PI);
+        float texv = phi / PI;
+        float4 skyColor = tex2D<float4>(skyTex, texu, texv);
+        color += vec3(skyColor.x, skyColor.y, skyColor.z);
     }
 
 

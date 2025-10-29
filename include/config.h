@@ -28,9 +28,14 @@ namespace Config {
 // ============================================================================
 // Simulation Parameters
 // ============================================================================
+// #define SIMULATION_MAX_STEPS 500
+// #define SIMULATION_DH 0.1f
+// #define SIMULATION_VOLUMETRIC_STEP_SIZE 0.1f // 10 steps inside the volume
+
 namespace Simulation {
-    constexpr int MAX_STEPS = 500;
-    constexpr float dh = 0.1f;
+    constexpr int MAX_STEPS = 1000;
+    constexpr float dh = 0.05f;
+    // constexpr float VOLUMETRIC_STEP_SIZE = SIMULATION_VOLUMETRIC_STEP_SIZE;
 }
 
 // ============================================================================
