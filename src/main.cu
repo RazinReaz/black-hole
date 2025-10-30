@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_gl_interop.h>
+#include <curand_kernel.h>
 
 #include <iostream>
 #include <ctime>
@@ -33,7 +34,7 @@
 
 
 // Camera parameters
-const vec3  cam_position = vec3(0, 1, 20);
+const vec3  cam_position = vec3(0, 0, 20);
 const vec3  cam_up = vec3(0, 1, 0);
 const float cam_yaw = -90.0f;
 const float cam_pitch = 0.0f;
@@ -44,8 +45,9 @@ Camera camera(cam_position, cam_up, cam_yaw, cam_pitch, cam_fov, cam_near, cam_f
 float widthMultiplier = Config::INV_WIDTH * camera.fullwidth;
 float heightMultiplier = Config::INV_HEIGHT * camera.fullheight;
 
-Blackhole blackhole(1.0f);
+Blackhole blackhole(0.7f);
 float t = 0.0f;
+const unsigned long SEED = 123;
 
 void framebuffer_size_callback(GLFWwindow *window, int width, int height);
 void mouse_callback(GLFWwindow* window, double xposIn, double yposIn);
@@ -54,12 +56,19 @@ void takeScreenshot(GLFWwindow *window, const std::string &filename);
 
 const char *vertexShaderPath = "assets/shaders/cuda/vert.vs";
 const char *fragmentShaderPath = "assets/shaders/cuda/frag.fs";
-const char *skyboxPath = "assets/skybox/space3.jpg";
+const char *skyboxPath = "assets/skybox/space.jpg";
 
 
 // CUDA/OpenGL texture object for sky
 cudaTextureObject_t skyTex = 0;
 cudaArray_t skyCudaArray = nullptr; // keep for cleanup
+
+
+__global__ void initialize_rng(curandState_t* states, unsigned long seed, int total) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= total) return;
+    curand_init(seed, idx, 0, &states[idx]);
+}
 
 __global__
 void render(
@@ -71,7 +80,8 @@ void render(
     Blackhole blackhole,
     bool useGeodesic,
     float time,
-    cudaTextureObject_t skyTex
+    cudaTextureObject_t skyTex,
+    curandState_t* states
 ) 
 {
 	int pixelx = threadIdx.x + blockIdx.x * blockDim.x;
@@ -79,7 +89,7 @@ void render(
     if (pixelx >= width || pixely >= height) return;
 	int offset = pixelx + pixely * width;
     
-
+    curandState_t localState = states[offset];
     float imagePlaneU = (float)pixelx * wMult;
     float imagePlaneV = (float)pixely * hMult;
     vec3 color = vec3(0.0f, 0.0f, 0.0f);
@@ -93,7 +103,6 @@ void render(
     vec3 w = u.cross(norm_dir).normalize();
     vec3 v = w.cross(u).normalize();
     Ray ray(rayOrigin, norm_dir, u, v);
-    bool hit = false;
     float transmittance = 1.0f;
 
     for (int i = 0; i < Simulation::MAX_STEPS; i++) {
@@ -103,7 +112,7 @@ void render(
         else { ray.step_cartesian(norm_dir, dh); }
         
         if (ray.r <= blackhole.radius) {
-            hit = true;
+            transmittance = 0.0f;
             break;
         }
         p1 = ray.w_position;
@@ -120,24 +129,34 @@ void render(
             if (fmaxf(r0, r1) > blackhole.accr_r1 && fminf(r0, r1) < blackhole.accr_r2) {
                 // volumetric rendering start
                 vec3 dir = (p1 - p0);
-                float step_size = 0.01f;
+                float step_size = 0.1f;
                 for (float t = 0.0f; t<=1.0f; t += step_size) {
                     vec3 pos = p0 + t * dir;
                     float r = sqrtf(pos.x * pos.x + pos.z * pos.z);
-                    float density = blackhole.disk_density(pos.y, r);
+                    float angular_velocity = 1.0f / powf(r, 1.5f);
+                    // Swirling accretion disk
+                    float phi = atan2f(pos.z, pos.x) + angular_velocity * time * 5.0f;
+                    float noise = perlin_noise_3d(r * cosf(phi) + blackhole.accr_r2, pos.y + blackhole.disk_height, r * sinf(phi) + blackhole.accr_r2); // offsetting to keep coordinates positive
+                    float density = blackhole.disk_density(pos.y, r) * noise;
                     vec3 emission = blackhole.disk_emission(r);
                     color += emission * density * transmittance * step_size;
                     transmittance *= expf(-density * blackhole.absorption * step_size);
-                    if (transmittance < 1e-4f) {
-                        hit = true;
-                        break;
+                    
+                    /* russian roulette */
+                    if (transmittance < 1e-3f) {
+                        float continue_prob = 0.5f;
+                        if (curand_uniform(&localState) > continue_prob) {
+                            transmittance = 0.0f;
+                            break;
+                        }
+                        transmittance /= continue_prob;
                     }
                 }
             }
         }
     }
-    if (!hit) {
-        // color.setXYZ(0.0f, 0.0f, 0.0f);
+    // Skybox
+    if (transmittance > 0.0f) {
         vec3 ray_dir = (p1 - p0).normalize();
         float phi = acosf(fmaxf(-1.0f, fminf(1.0f, ray_dir.y)));
         float theta = atan2f(ray_dir.z, ray_dir.x);
@@ -266,6 +285,10 @@ int main() {
     shader.setInt("tex", 0);
 
     blackhole.print();
+    curandState_t *d_states; //declare the states array
+    CUDA_CHECK(cudaMalloc(&d_states, Config::WIDTH * Config::HEIGHT * sizeof(curandState_t))); 
+    initialize_rng<<<(Config::WIDTH * Config::HEIGHT + 255) / 256, 256>>>(d_states, SEED, Config::WIDTH * Config::HEIGHT);
+
 
     while (!glfwWindowShouldClose(window)) {
         float currentFrame = (float)glfwGetTime();
@@ -287,7 +310,8 @@ int main() {
                 Simulation::dh,
                 camera, blackhole,
                 g_state.useGeodesic, t,
-                skyTex
+                skyTex, 
+                d_states
             );
 
         cudaDeviceSynchronize();

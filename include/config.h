@@ -34,7 +34,7 @@ namespace Config {
 
 namespace Simulation {
     constexpr int MAX_STEPS = 1000;
-    constexpr float dh = 0.05f;
+    constexpr float dh = 0.1f;
     // constexpr float VOLUMETRIC_STEP_SIZE = SIMULATION_VOLUMETRIC_STEP_SIZE;
 }
 

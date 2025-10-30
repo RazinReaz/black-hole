@@ -11,7 +11,7 @@ bin/
 
 # Ignore dependency libraries (if not part of the repo)
 dependencies/
-logs/
+logs/*.jpg
 
 assets/screenshots/
 assets/models/*

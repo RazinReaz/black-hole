@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
+#include "math/vec3.h"
 
 
 __device__ inline float lerp(float t, float a, float b) {
@@ -72,4 +73,48 @@ __device__ float perlin_noise_2d(float x, float y) {
     
     // Map result to [0, 1] range
     return (res + 1.0f) / 2.0f; 
+}
+
+// 3D Perlin noise (CUDA device function)
+
+__device__ float grad3(int hash, float x, float y, float z) {
+    // Convert low 4 bits of hash code into 12 gradient directions.
+    int h = hash & 15;
+    float u = h < 8 ? x : y;
+    float v = h < 4 ? y : (h == 12 || h == 14 ? x : z);
+    return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
+}
+
+__device__ float perlin_noise_3d(float x, float y, float z) {
+    // Find unit grid cell containing point and wrap with 255
+    int X = (int)floorf(x) & 255;
+    int Y = (int)floorf(y) & 255;
+    int Z = (int)floorf(z) & 255;
+
+    // Get relative coordinates within grid cell
+    x -= floorf(x);
+    y -= floorf(y);
+    z -= floorf(z);
+
+    // Compute fade curves for each coordinate
+    float u = fade(x);
+    float v = fade(y);
+    float w = fade(z);
+
+    // Hash coordinates of the 8 cube corners
+    int A  = p[X] + Y;
+    int AA = p[A] + Z;
+    int AB = p[A + 1] + Z;
+    int B  = p[X + 1] + Y;
+    int BA = p[B] + Z;
+    int BB = p[B + 1] + Z;
+
+    // Blend contributions from the eight corners
+    float res = lerp(w,lerp(v,lerp(u,grad3(p[AA], x, y, z),grad3(p[BA], x - 1.0f, y, z)),
+                    lerp(u,grad3(p[AB], x, y - 1.0f, z),grad3(p[BB], x - 1.0f, y - 1.0f, z))),
+                lerp(v,lerp(u,grad3(p[AA + 1], x, y, z - 1.0f),grad3(p[BA + 1], x - 1.0f, y, z - 1.0f)),
+                    lerp(u,grad3(p[AB + 1], x, y - 1.0f, z - 1.0f),grad3(p[BB + 1], x - 1.0f, y - 1.0f, z - 1.0f))));
+
+    // Map result from [-1,1] to [0,1]
+    return (res + 1.0f) * 0.5f;
 }
